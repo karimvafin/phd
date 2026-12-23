@@ -181,35 +181,235 @@ The remaining compute-efficiency comparison is CD versus best-of-2, 4, and 8, wi
 
 [Notebook](07_gsm8k_transfer.ipynb) · [Full predictions](07_gsm8k_transfer_results/gsm8k_hh_transfer_full_predictions.csv) · [Original summary](07_gsm8k_transfer_results/gsm8k_hh_transfer_full_summary.csv) · [Original paired results](07_gsm8k_transfer_results/gsm8k_hh_transfer_full_paired.csv)
 
-## Conclusions
+## HH Logit MLP DPO
 
-1. **The main effect reproduces at T=1.** CD with K candidates per block reaches the reward of best-of-K with a 2–2.5× larger K. Example: M=16, K=8 ≈ best-of-20.
-2. **At an equal token budget, CD beats best-of-K in all 9 configurations**: 1.25–3× more efficient, Δ from +0.29 to +1.27.
-3. **The effect is robust.** It holds under an independent judge, on finished responses only, and in wall-clock time, although the time gain is smaller: 1.4–1.9×. M=32 gives the best cost/quality trade-off.
-4. **M acts as a trade-off knob.** Smaller blocks give higher reward and a stronger deviation from π_ref. At M=64 (only 4 blocks per response) the gain is small: 1.3×.
-5. **At T=0.7 the effect nearly vanishes.** The scorer must be trained at the same temperature CD runs at: this adds +0.4–0.65 reward. Even then CD is only on par with best-of-K in tokens. The main reason is that at low temperature responses to the same prompt differ less in quality, so prefix selection gains little. Most of CD's gain at T=1 appears to come from high sample diversity.
-6. **Best-of-K looks better in KL, but the comparison is unfair.** For CD this is an upper bound, and most likely a loose one: sibling candidates share a common prefix.
+### Data
 
-## Limitations
+| Split | Dataset | Size | Use |
+|---|---|---:|---|
+| DPO training | Anthropic HH | 10,000 pairs | Train heads |
+| DPO validation | Anthropic HH | 500 pairs | Select checkpoints |
+| DPO test | Anthropic HH | 500 pairs | Measure preference accuracy and relative margin |
+| Generation evaluation | Held-out Anthropic HH | 500 prompts | Skywork reward |
+| Cross-task evaluation | GSM8K test | 1,319 problems | Exact match for Qwen3-1.7B heads trained on HH |
 
-- **No LLM judge.** Both extra RMs are models of the same kind as the target. The paper used a separate, stronger model for evaluation.
-- **Time** is measured on a batch of 50 prompts on a T4. Single-request latency of CD is higher than best-of-K, because blocks are generated sequentially.
-- **Different models.** Instead of PaLM 2 we use open 0.5–0.6B models, so absolute reward values are not comparable with the paper. Only the ordering of methods is comparable.
+### Compared methods
 
----
+| Head | Inputs | Layer widths, including input and output |
+|---|---|---|
+| Frozen Qwen | — | No trainable head |
+| Logits-only MLP64 | Current top-20 logits + 8 position features | 28 → 64 → 20 |
+| Logits-only MLP128 | Same 28 features | 28 → 128 → 20 |
+| Logits-only MLP64×64 | Same 28 features | 28 → 64 → 64 → 20 |
+| Logits-only MLP256 | Same 28 features | 28 → 256 → 20 |
+| Logits-only MLP64×64×64 | Same 28 features | 28 → 64 → 64 → 64 → 20 |
+| Logits-only MLP256×256×256 | Same 28 features | 28 → 256 → 256 → 256 → 20 |
+| Window5 + MLP64 | Current top-20 logits + 8 position features + four previous top-20 vectors | 108 → 64 → 20 |
+| Hidden16 + MLP64 | Current top-20 logits + 8 position features + final hidden state projected to 16 | 44 → 64 → 20 |
+| Hidden32 + MLP64 | Same inputs with a 32-dimensional projection | 60 → 64 → 20 |
+| Hidden64 + MLP64 | Same inputs with a 64-dimensional projection | 92 → 64 → 20 |
+| Hidden128 + MLP64 | Same inputs with a 128-dimensional projection | 156 → 64 → 20 |
 
-Code:
-- `01_rollouts.ipynb` — π_ref responses and their rewards;
-- `02_train_scorer.ipynb` — prefix scorer training;
-- `03_eval.ipynb` — best-of-K vs CD comparison;
-- `04_feedback.ipynb` — robustness checks;
-- `05_temp07.ipynb` — scorer trained at T=0.7;
-- `06_equal_tokens.ipynb` — comparison with best-of-K at exactly equal token count (CPU).
+- Each top-20 vector is sorted by rank and centered by its maximum. The learned position vector is constant across steps. Window5 zero-pads missing history at the start of a response.
+- MLP hidden layers use GELU. Each head outputs 20 residuals for the current top-20 logits, preserving their combined probability mass and leaving tail probabilities unchanged.
+- Frozen generators are Qwen2.5-0.5B-Instruct and Qwen3-1.7B in non-thinking mode.
+- Standard DPO with β=0.1, learning rate 3×10⁻⁴, batch size 32 pairs, and up to 3 epochs.
+- One sample per evaluation prompt at T=1, with caps of 256 tokens on HH and 512 on GSM8K.
 
-Kaggle datasets:
-- [`cd-hh-rollouts`](https://www.kaggle.com/datasets/karimvafin/cd-hh-rollouts) (`01`): T=1 π_ref responses with Skywork 0.6B rewards for 10,000 HH train prompts × 2 (`train.parquet`), the 500 held-out test prompts (`test_prompts.parquet`), and the generation config (`config.json`).
-- [`cd-hh-scorer`](https://www.kaggle.com/datasets/karimvafin/cd-hh-scorer) (`02`): the T=1 prefix scorer (Qwen2.5-0.5B + value head, fp16) with tokenizer, `scorer_config.json` (reward normalization, validation metrics), and the training log `metrics.jsonl`.
-- [`cd-hh-eval`](https://www.kaggle.com/datasets/karimvafin/cd-hh-eval) (`03`): per-prompt best-of-K (`bon_*.parquet`) and CD (`cd_M*_K*_*.parquet`) responses with rewards and token counts on the 500 test prompts, plus `run_meta.json`, `summary.csv`, `paired.csv` and `curves.png`.
-- [`cd-hh-feedback`](https://www.kaggle.com/datasets/karimvafin/cd-hh-feedback) (`04`): robustness checks: independent-judge scores (`judge_*.parquet`, `judges.csv`), wall-clock timing (`timing.csv`), length/finished stats (`lengths.csv`), and best-of-K and CD runs at T=0.7 with the T=1 scorer (`tbon_*`, `temperature.csv`).
-- [`cd-hh-scorer-t07`](https://www.kaggle.com/datasets/karimvafin/cd-hh-scorer-t07) (`05`): the prefix scorer retrained on T=0.7, top-p=0.9 responses, in the same format as `cd-hh-scorer`.
-- [`cd-hh-t07`](https://www.kaggle.com/datasets/karimvafin/cd-hh-t07) (`05`): T=0.7 train responses with rewards (`train_t07.parquet`), CD runs with the T=0.7 scorer, pair_acc tables, and `summary_t07.csv`.
+### Results
+
+#### Qwen2.5-0.5B-Instruct · Initial logits-only run
+
+| Method | N | Mean reward | EOS rate | Mean response tokens | Seconds per prompt |
+|---|---:|---:|---:|---:|---:|
+| reference | 500 | -6.1235 | 0.528 | 180.738 | 0.543 |
+| MLP, 1 layer, hs=64 | 500 | -6.0287 | 0.544 | 180.408 | 0.552 |
+
+#### Qwen2.5-0.5B-Instruct · Hidden-state projection sweep
+
+| Method | N | Mean reward | Δ vs frozen Qwen [95% CI] | EOS rate | Mean response tokens | Seconds per prompt |
+|---|---:|---:|---:|---:|---:|---:|
+| Frozen Qwen | 500 | −6.124 | — | 52.8% | 180.7 | 0.578 |
+| Logits-only + MLP64 | 500 | −6.072 | +0.051 [−0.147, +0.251] | 54.6% | 180.9 | 0.591 |
+| Hidden16 + MLP64 | 500 | −6.042 | +0.082 [−0.190, +0.354] | 56.4% | 179.4 | 0.588 |
+| Hidden32 + MLP64 | 500 | −5.854 | +0.270 [−0.013, +0.560] | 58.8% | 177.1 | 0.590 |
+| Hidden64 + MLP64 | 500 | −5.839 | +0.284 [+0.001, +0.563] | 55.6% | 180.0 | 0.588 |
+| Hidden128 + MLP64 | 500 | −6.028 | +0.095 [−0.175, +0.359] | 57.4% | 176.7 | 0.555 |
+
+- Hidden64 had the highest mean reward. Its paired interval against hidden32 included zero.
+- HH test preference accuracy was 47.4% for frozen Qwen and logits-only, 47.6% for hidden16/32/64, and 47.2% for hidden128.
+
+#### Qwen3-1.7B · HH and GSM8K transfer (Kaggle version 6)
+
+| Method | HH reward | HH Δ reward [95% CI] | GSM8K strict accuracy | GSM8K boxed-fallback accuracy | GSM8K boxed-fallback Δ, pp [95% CI] |
+|---|---:|---:|---:|---:|---:|
+| Frozen Qwen | 1.490 | — | 20.02% | 72.10% | — |
+| mlp_64 | 1.549 | +0.060 [-0.087, +0.206] | 20.09% | 72.71% | +0.61 [-1.21, +2.43] |
+| mlp_128 | 1.533 | +0.043 [-0.110, +0.196] | 19.33% | 71.65% | -0.45 [-2.20, +1.21] |
+| mlp_64x64 | 1.583 | +0.093 [-0.060, +0.243] | 19.71% | 72.18% | +0.08 [-1.74, +1.90] |
+| mlp_256 | 1.509 | +0.019 [-0.150, +0.189] | 19.71% | 71.11% | -0.99 [-2.73, +0.76] |
+| mlp_64x64x64 | 1.548 | +0.058 [-0.090, +0.200] | 19.64% | 71.57% | -0.53 [-2.35, +1.29] |
+| mlp_256x256x256 | 1.533 | +0.044 [-0.071, +0.157] | 19.41% | 72.10% | +0.00 [-1.44, +1.52] |
+| window5 | 1.500 | +0.010 [-0.143, +0.157] | 19.33% | 71.87% | -0.23 [-1.90, +1.44] |
+| hidden16 | 1.350 | -0.140 [-0.302, +0.022] | 19.18% | 70.74% | -1.36 [-3.71, +0.99] |
+| hidden32 | 1.480 | -0.009 [-0.182, +0.166] | 19.41% | 70.66% | -1.44 [-3.79, +0.83] |
+| hidden64 | 1.381 | -0.109 [-0.285, +0.066] | 19.18% | 70.36% | -1.74 [-3.94, +0.53] |
+| hidden128 | 1.485 | -0.004 [-0.178, +0.166] | 19.03% | 69.98% | -2.12 [-4.32, +0.15] |
+
+- GSM8K strict scoring requires a standalone `#### <number>` line. The fallback accepts numeric LaTeX boxed answers. Unparsed answers count as incorrect.
+- HH reward intervals include zero for all 11 heads. Hidden-state heads improved the reference-relative DPO margin on 58.6–59.6% of held-out pairs.
+- With the boxed fallback, hidden-state heads scored 1.36–2.12 percentage points below frozen Qwen. Their paired intervals include zero and allow losses greater than 2 points.
+- [Notebook](09_hh_logit_mlp_dpo.ipynb) · [Saved results](09_qwen3_17b_results/qwen3_17b_logit_dpo/) · [Kaggle notebook](https://www.kaggle.com/code/karimvafin/09-hh-logit-mlp-dpo)
+
+## HH Vocabulary Projection DPO
+
+### Data
+
+| HH split | Size |
+|---|---:|
+| DPO training | 10,000 preference pairs |
+| DPO validation | 500 preference pairs |
+| DPO test | 500 preference pairs |
+| Generation evaluation | 500 held-out prompts |
+
+### Compared methods
+
+| Method | Trainable weights | Learning rate |
+|---|---|---:|
+| Frozen Qwen | — | — |
+| Full projection | Independent copy of the vocabulary projection | 1×10⁻⁵ |
+| LoRA projection | Rank-16 update to the vocabulary projection, α=32 | 3×10⁻⁴ |
+
+- Qwen2.5-0.5B-Instruct with frozen backbone and input embeddings. DPO β=0.1, batch size 32 pairs, 3 epochs. Both arms selected epoch 1 by validation DPO loss.
+- Generation uses one sample per prompt at T=1 with an unfiltered vocabulary and a 256-token cap. Reward is the Skywork score.
+
+### Results
+
+| Method | Mean reward | Δ vs frozen Qwen [paired 95% CI] | EOS rate | Mean response tokens | Seconds per prompt |
+|---|---:|---:|---:|---:|---:|
+| Frozen Qwen | −6.124 | — | 52.8% | 180.7 | 0.588 |
+| Full projection | −6.304 | −0.180 [−0.456, +0.093] | 58.8% | 174.3 | 0.588 |
+| LoRA projection | −6.442 | −0.319 [−0.595, −0.042] | 52.4% | 180.5 | 0.595 |
+
+| Method | Held-out DPO loss | Preference accuracy | Mean relative margin | Positive relative margin | Mean token KL |
+|---|---:|---:|---:|---:|---:|
+| Frozen Qwen | 0.6931 | 47.4% | 0.000 | 0.0% | 0.0000 |
+| Full projection | 0.6899 | 47.4% | +0.281 | 55.2% | 0.0186 |
+| LoRA projection | 0.6884 | 48.0% | +0.434 | 53.6% | 0.0216 |
+
+- Full projection minus LoRA reward was +0.139 [−0.135, +0.414].
+- From epoch 1 to 3, validation loss rose from 0.692 to 0.697 for full projection and from 0.690 to 0.834 for LoRA.
+- [Notebook](11_hh_projection_dpo.ipynb) · [Saved results](11_hh_projection_dpo_results/hh_projection_dpo/) · [Kaggle run](https://www.kaggle.com/code/karimvafin/11-hh-projection-dpo)
+
+## RLVR Beyond Temperature MATH500 Experiment
+
+### Data
+
+| Split | Dataset | Distinct problems | Rollouts per problem | Total rollouts |
+|---|---|---:|---:|---:|
+| RLVR training | DAPO-Math-17K subset | 128 | 8 | 1,024 per trained method |
+| Temperature selection | Disjoint DAPO-Math-17K subset | 32 | 8 | 256 per temperature |
+| Final evaluation | Seeded MATH-500 subset | 64 | 16 | 1,024 per method |
+
+- Reduced-budget Table 1 reproduction with seed 0 and a 512-token completion cap. [Beyond Temperature](https://timothygao8710.github.io/blogs/beyond-temperature/)
+
+### Compared methods
+
+| Method | Parameters updated | Logit transformation | Evaluation temperature |
+|---|---|---|---:|
+| Frozen Qwen, best global T | None | Global temperature | 0.3 |
+| LogitMLP | Width-256 head | Monotonic, piecewise-linear transform over the full vocabulary | 1.0 |
+| Hidden256 + MLP256 | 256-dimensional hidden-state projection and 256-wide MLP | Top-20 residuals with preserved probability mass | 1.0 |
+| Full-parameter RLVR | All Qwen parameters | Learned backbone weights | 1.0 |
+
+- Qwen3-1.7B, non-thinking mode, Kaggle T4, FP16 compute.
+- DAPO-style pass@1 training at T=1 with binary answer reward, 8 rollouts per group, and 2 optimizer passes per retained batch.
+
+### Results
+
+| Reference temperature | 0.3 | 0.5 | 0.8 | 1.0 | 1.3 |
+|---|---:|---:|---:|---:|---:|
+| DAPO validation correct / 256 | **2** | 2 | 0 | 1 | 0 |
+
+- T=0.3 won the tie with T=0.5 under the lower-temperature tie-break.
+
+| Training method | Mixed groups / 128 | Parsed / 1,024 | Hit token cap / 1,024 | Optimizer updates |
+|---|---:|---:|---:|---:|
+| LogitMLP | 8 | 61 | 970 | 16 |
+| Hidden256 + MLP256 | 7 | 61 | 972 | 14 |
+| Full-parameter RLVR | 6 | 67 | 959 | 12 |
+
+| Method | Mean accuracy | Worst@8 | Best@8 | Parsed | Hit token cap | Accuracy among parsed | Mean response tokens |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Frozen Qwen, T=0.3 | **43.75%** | **31.85%** | 55.77% | 50.00% | 51.37% | 87.50% | 424.6 |
+| LogitMLP | 41.80% | 28.82% | 56.46% | 48.93% | 52.64% | 85.43% | 424.9 |
+| Hidden256 + MLP256 | 42.48% | 28.46% | **56.83%** | 48.54% | 52.93% | 87.53% | 427.6 |
+| Full-parameter RLVR | 29.10% | 12.31% | 46.65% | 32.62% | 67.77% | 89.22% | 469.1 |
+
+| Difference vs frozen Qwen, pp [paired 95% CI] | Mean accuracy | Worst@8 | Best@8 |
+|---|---:|---:|---:|
+| LogitMLP | −1.95 [−4.30, 0.00] | −3.03 [−8.54, +1.71] | +0.69 [−2.10, +3.40] |
+| Hidden256 + MLP256 | −1.27 [−3.71, +0.98] | −3.40 [−8.79, +1.10] | +1.06 [−2.31, +4.56] |
+| Full-parameter RLVR | −14.65 [−21.68, −8.11] | −19.54 [−28.42, −11.47] | −9.12 [−16.70, −1.90] |
+
+- Neither head showed a clear gain over frozen Qwen. Hidden256 + MLP256 had the highest Best@8 point estimate.
+- Full-parameter RLVR had the highest truncation rate and the lowest answer extraction rate. The comparison uses different evaluation temperatures.
+- [Notebook](10_beyond_temperature_rlvr.ipynb) · [Saved outputs](10_beyond_temperature_rlvr_results/beyond_temperature_pilot/) · [Kaggle run](https://www.kaggle.com/code/karimvafin/notebook4a7bde604c/output?scriptVersionId=376579228)
+
+### Full MATH-500 evaluation with lm-eval
+
+- Qwen3-1.7B, zero-shot, non-thinking mode, one sample per problem, 2,048-token generation cap.
+
+| Method | Temperature | Math-Verify correct / 500 | Math-Verify accuracy | Δ vs. frozen at T=1.0 (pp) |
+|---|---:|---:|---:|---:|
+| Frozen Qwen | 0.3 | 349 | 69.8% | −0.8 |
+| Frozen Qwen | 0.5 | **362** | **72.4%** | +1.8 |
+| Frozen Qwen | 0.8 | 347 | 69.4% | −1.2 |
+| Frozen Qwen | 1.0 | 353 | 70.6% | 0.0 |
+| Frozen Qwen | 1.3 | 340 | 68.0% | −2.6 |
+| LogitMLP | 1.0 | 339 | 67.8% | −2.8 |
+| Hidden256 + MLP256 | 1.0 | 352 | 70.4% | −0.2 |
+| Full-parameter RLVR | 1.0 | 343 | 68.6% | −2.0 |
+
+- Exact match was 0.0% in all runs.
+- [Temperature sweep notebook](12_math500_temp_sweep.ipynb) · [Frozen sweep results](https://drive.google.com/file/d/1B363oxfVMmEtEfSDzBkgpSq6vyhUyROr/view) · [Tuned evaluation notebook](12_math500_lm_eval.ipynb) · [Tuned results](12_math500_lm_eval_results/12_math500_lm_eval/summary.csv)
+
+## MATH-500 token-64 early-abort comparison
+
+### Data
+
+- Frozen Qwen2.5-Math-1.5B at T=1.0. MATH-500 split into 200 training, 30 validation, and 70 held-out test problems.
+- 16 shared completions per problem, capped at 1,024 tokens each. Test results average 20 shared replay orders per problem.
+
+### Compared methods
+
+| Method | Scoring rule at token 64 |
+|---|---|
+| Frozen majority vote | Continue every attempt |
+| Early-abort MLP | Predict eventual correctness from the frozen layer-14 hidden state |
+| LogitMLP-256 | Mean prefix log-probability gain over frozen Qwen |
+| Hidden256 + MLP256 | Mean prefix log-probability gain using a hidden-state projection and top-20 logit residuals |
+| CD scorer | Predict rollout reward with a LoRA-adapted Qwen value head |
+
+- Validation sets the abort thresholds. An aborted attempt costs 64 generated tokens and casts no vote. Each budget applies to the sum of generated tokens across attempts on one problem.
+
+### Results
+
+| Method | 1,000 tokens | 2,000 tokens | 4,000 tokens | 8,000 tokens | Token-64 AUROC |
+|---|---:|---:|---:|---:|---:|
+| Frozen majority vote | 25.43% | 35.36% | 49.57% | 60.71% | — |
+| Early-abort MLP | 30.36% | 40.71% | 57.21% | 62.79% | 0.669 |
+| LogitMLP-256 | **35.86%** | **49.00%** | 60.29% | 64.00% | 0.753 |
+| Hidden256 + MLP256 | 32.86% | 43.43% | 56.29% | 62.93% | 0.701 |
+| CD scorer | 35.00% | 48.43% | **61.00%** | **64.79%** | **0.757** |
+
+| Math-Verify accuracy gain vs. frozen, pp [paired 95% CI] | 1,000 tokens | 2,000 tokens | 4,000 tokens | 8,000 tokens |
+|---|---:|---:|---:|---:|
+| Early-abort MLP | +4.93 [+2.00, +7.93] | +5.36 [+1.86, +8.93] | +7.64 [+2.57, +12.86] | +2.07 [−2.14, +6.57] |
+| LogitMLP-256 | +10.43 [+6.93, +14.21] | +13.64 [+8.86, +18.64] | +10.71 [+4.79, +16.50] | +3.29 [−2.00, +8.21] |
+| Hidden256 + MLP256 | +7.43 [+3.86, +11.07] | +8.07 [+3.79, +12.43] | +6.71 [+0.36, +12.93] | +2.21 [−4.29, +8.50] |
+| CD scorer | +9.57 [+6.57, +13.00] | +13.07 [+9.21, +17.29] | +11.43 [+7.00, +16.07] | +4.07 [+0.50, +8.00] |
+
+- At 8,000 tokens, the saved pool ran out before the cap on 71% of problems for LogitMLP-256 and 81% for CD. Results measure offline replay accuracy and generated tokens.
+- [Notebook](14_math500_prefix64_comparison.ipynb) · [Full Colab results](https://drive.google.com/file/d/1wRTBr1FRkchmRpRUCY5oT2aTzQpzImrN/view)
+

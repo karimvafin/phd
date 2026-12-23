@@ -2,3 +2,6 @@ data/
 runs/
 .env
 CLAUDE.md
+scientific_discussion_09.12.2026/
+AGENTS.md
+controlled_decoding/logs
